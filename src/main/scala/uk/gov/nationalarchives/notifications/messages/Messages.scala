@@ -86,68 +86,93 @@ object Messages {
     val sendEmails = environment != "dev"
     for {
       context <- messages.context(incomingEvent)
-      result <- (Option.when(sendEmails)(
-        sendEmailMessage(incomingEvent, context) |+| sendGovUkNotifyEmailMessage(incomingEvent, context)
-      ).flatten
-        |+| sendSlackMessage(incomingEvent, context)
-        |+| sendSNSMessage(incomingEvent, context))
-        .getOrElse(IO.pure("No messages have been sent"))
+      operations = List(
+        if (sendEmails) sendEmailMessage(incomingEvent, context) else IO.pure(None),
+        if (sendEmails) sendGovUkNotifyEmailMessages(incomingEvent, context) else IO.pure(None),
+        sendSlackMessage(incomingEvent, context),
+        sendSNSMessage(incomingEvent, context)
+      )
+      result <- runIndependently(operations)
     } yield result
   }
 
-  private def sendEmailMessage[T <: IncomingEvent, TContext](incomingEvent: T, context: TContext)(implicit messages: Messages[T, TContext]): Option[IO[String]] = {
-    messages
-      .email(incomingEvent, context)
-      .map(email => {
-        IO.fromTry(SESUtils(SESClients.ses(config.getString("ses.endpoint"))).sendEmail(email).map(_.messageId()))
-      })
-  }
-
-  private def sendGovUkNotifyEmailMessage[T <: IncomingEvent, TContext](incomingEvent: T, context: TContext)(implicit messages: Messages[T, TContext]): Option[IO[String]] = {
-    lazy val notifyClient = new NotificationClient(
-      eventConfig("gov_uk_notify.api_key"),
-      config.getString("gov_uk_notify.endpoint")
-    )
-
-    messages
-      .govUkNotifyEmail(incomingEvent, context)
-      .map(emailDetails =>
-        IO.fromTry(Try {
-          notifyClient.sendEmail(
-            emailDetails.templateId,
-            emailDetails.userEmail,
-            emailDetails.personalisation.asJava,
-            emailDetails.reference
-          )
-        }.map(_.getNotificationId.toString))
-      ).headOption
-  }
-
-  private def sendSNSMessage[T <: IncomingEvent, TContext](incomingEvent: T, context: TContext)(implicit messages: Messages[T, TContext]): Option[IO[String]] = {
-    messages
-      .sns(incomingEvent, context)
-      .map(snsMessageDetails => {
-        val endpoint = config.getString("sns.endpoint")
-        val messageBody = snsMessageDetails.messageBody
-        val topicArn = snsMessageDetails.snsTopic
-        IO(SNSUtils(SNSClients.sns(endpoint)).publish(messageBody, topicArn).toString)
-      })
-  }
-
-  private def sendSlackMessage[T <: IncomingEvent, TContext](incomingEvent: T, context: TContext)(implicit messages: Messages[T, TContext]): Option[IO[String]] = {
-    val urls = webhookUrlsForEvent(incomingEvent)
-    messages.slack(incomingEvent, context).map { message =>
-      AsyncHttpClientCatsBackend.resource[IO]().use { backend =>
-        urls
-          .traverse { url =>
-            backend.send(buildRequest(message, url)).flatMap { response =>
-              IO.fromEither(response.body.left.map(e => new RuntimeException(e)))
-            }
-          }
-          .map(_.mkString("\n"))
+  private def runIndependently(operations: List[IO[Option[String]]]): IO[String] =
+    operations.traverse(_.attempt).flatMap { results =>
+      results.collectFirst { case Left(error) => error } match {
+        case Some(error) => IO.raiseError[String](error)
+        case None =>
+          val messages = results.collect { case Right(Some(message)) => message }
+          if (messages.isEmpty) IO.pure("No messages have been sent")
+          else IO.pure(messages.foldLeft("")(_ |+| _))
       }
     }
-  }
+
+  private def sendEmailMessage[T <: IncomingEvent, TContext](incomingEvent: T, context: TContext)(implicit messages: Messages[T, TContext]): IO[Option[String]] =
+    IO.defer {
+      messages.email(incomingEvent, context) match {
+        case None => IO.pure(None)
+        case Some(email) =>
+          IO.fromTry(SESUtils(SESClients.ses(config.getString("ses.endpoint"))).sendEmail(email).map(_.messageId())).map(Some(_))
+      }
+    }
+
+  private def sendGovUkNotifyEmailMessages[T <: IncomingEvent, TContext](incomingEvent: T, context: TContext)(implicit messages: Messages[T, TContext]): IO[Option[String]] =
+    IO.defer {
+      val notifyClient = new NotificationClient(
+        eventConfig("gov_uk_notify.api_key"),
+        config.getString("gov_uk_notify.endpoint")
+      )
+      val emailOperations = messages.govUkNotifyEmail(incomingEvent, context).map { emailDetails =>
+        IO.defer {
+          IO.fromTry(Try {
+            notifyClient.sendEmail(
+              emailDetails.templateId,
+              emailDetails.userEmail,
+              emailDetails.personalisation.asJava,
+              emailDetails.reference
+            )
+          }.map(_.getNotificationId.toString)).map(Some(_))
+        }
+      }
+      if (emailOperations.isEmpty) IO.pure(None)
+      else runIndependently(emailOperations).map(Some(_))
+    }
+
+  private def sendSNSMessage[T <: IncomingEvent, TContext](incomingEvent: T, context: TContext)(implicit messages: Messages[T, TContext]): IO[Option[String]] =
+    IO.defer {
+      messages.sns(incomingEvent, context) match {
+        case None => IO.pure(None)
+        case Some(snsMessageDetails) =>
+          val endpoint = config.getString("sns.endpoint")
+          val messageBody = snsMessageDetails.messageBody
+          val topicArn = snsMessageDetails.snsTopic
+          IO(SNSUtils(SNSClients.sns(endpoint)).publish(messageBody, topicArn).toString).map(Some(_))
+      }
+    }
+
+  private def sendSlackMessage[T <: IncomingEvent, TContext](incomingEvent: T, context: TContext)(implicit messages: Messages[T, TContext]): IO[Option[String]] =
+    IO.defer {
+      val urls = webhookUrlsForEvent(incomingEvent)
+      messages.slack(incomingEvent, context) match {
+        case None => IO.pure(None)
+        case Some(message) =>
+          AsyncHttpClientCatsBackend.resource[IO]().use { backend =>
+            runWebhookRequests(urls.toList.map { url =>
+              backend.send(buildRequest(message, url)).flatMap { response =>
+                IO.fromEither(response.body.left.map(e => new RuntimeException(e)))
+              }
+            }).map(Some(_))
+          }
+      }
+    }
+
+  private def runWebhookRequests(requests: List[IO[String]]): IO[String] =
+    requests.traverse(_.attempt).flatMap { results =>
+      results.collectFirst { case Left(error) => error } match {
+        case Some(error) => IO.raiseError[String](error)
+        case None => IO.pure(results.collect { case Right(message) => message }.mkString("\n"))
+      }
+    }
 
   private def buildRequest(message: SlackMessage, webhookUrl: String) =
     basicRequest.post(uri"$webhookUrl").body(message.asJson.noSpaces).contentType(MediaType.ApplicationJson)
