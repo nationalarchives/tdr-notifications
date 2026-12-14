@@ -62,4 +62,34 @@ class MessagesSpec extends LambdaSpecUtils {
       wiremockSnsEndpoint.verify(1, postRequestedFor(urlEqualTo("/")))
     }
   }
+
+  it should "send Slack when email delivery fails" in {
+    implicit val messages: TestMessages = new TestMessages
+    wiremockGovUkNotifyEndpoint.stubFor(
+      post(urlEqualTo("/v2/notifications/email")).willReturn(aResponse().withStatus(500).withBody("Email failed"))
+    )
+
+    intercept[Exception] {
+      Messages.sendMessages(event, "intg").unsafeRunSync()
+    }
+
+    wiremockSlackServer.verify(1, postRequestedFor(urlEqualTo("/webhook-url")))
+    wiremockSnsEndpoint.verify(1, postRequestedFor(urlEqualTo("/")))
+  }
+
+  it should "continue other delivery methods if SES email preparation fails" in {
+    implicit val messages: TestMessages = new TestMessages {
+      override def email(incomingEvent: GenericMessagesEvent, context: Unit): Option[SESUtils.Email] =
+        throw new RuntimeException("SES email preparation failed")
+    }
+    stubDummyGovUkNotifyEmailResponse()
+
+    intercept[RuntimeException] {
+      Messages.sendMessages(event, "intg").unsafeRunSync()
+    }
+
+    wiremockGovUkNotifyEndpoint.verify(1, postRequestedFor(urlEqualTo("/v2/notifications/email")))
+    wiremockSlackServer.verify(1, postRequestedFor(urlEqualTo("/webhook-url")))
+    wiremockSnsEndpoint.verify(1, postRequestedFor(urlEqualTo("/")))
+  }
 }
