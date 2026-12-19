@@ -3,7 +3,7 @@ import sbt.*
 object Dependencies {
   private val circeVersion = "0.14.17"
   private val sttpClient3Version = "3.11.0"
-  private val awsUtilsVersion = "0.1.341"
+  private val awsUtilsVersion = "0.1.345"
   private val elasticMqVersion = "1.7.1"
   private val nettyVersion = "4.1.142.Final"
 
