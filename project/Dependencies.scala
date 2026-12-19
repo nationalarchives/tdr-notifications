@@ -43,7 +43,7 @@ object Dependencies {
   lazy val scalaTest = "org.scalatest" %% "scalatest" % "3.2.20"
   lazy val wiremock = "com.github.tomakehurst" % "wiremock" % "3.0.1"
   lazy val typesafeConfig = "com.typesafe" % "config" % "1.4.10"
-  lazy val typeSafeLogging = "com.typesafe.scala-logging" %% "scala-logging" % "3.9.6"
+  lazy val typeSafeLogging = "com.typesafe.scala-logging" %% "scala-logging" % "4.0.0"
   lazy val elasticMq = "org.elasticmq" %% "elasticmq-server" % elasticMqVersion
   lazy val transformSchemas = "uk.gov.nationalarchives" % "da-transform-schemas" % "2.15"
   lazy val notifyJavaClient = "uk.gov.service.notify" % "notifications-java-client" % "6.2.1-RELEASE"
